@@ -1,9 +1,12 @@
 // ---- Changelog ----
+// [2026-12-13 16:33] DudeMan CC -- the switch is CC_NG_INPUT_LINES_TRACT (was CC_NG_SPEAKER_MARK_TRACT, never set). The two
+//       ids name the LINE a text came by (.self = this mind's own output, .user = said to it); the mind's reader
+//       stimulates that line's node and labels nothing (Josh 12-13: self is learned).
 // [2026-12-13 15:42] DudeMan CC -- review fixes (Codex gpt-6.3-astra 12-13, findings 4, 5): the switch has its own name
-//       (CC_NG_SPEAKER_MARK_TRACT), a failed tract write or directory creation is said on stderr and counted, and a
+//       (CC_NG_INPUT_LINES_TRACT), a failed tract write or directory creation is said on stderr and counted, and a
 //       test reads the ids back through the real writer (deposit_turn_to).
-// [2026-12-13 15:17] DudeMan CC (Claude Fable 5.2, laptop; SQ11) -- deposit_turn states who spoke (CC_NG_SPEAKER_MARK_TRACT)
-// What: with CC_NG_SPEAKER_MARK_TRACT on, deposit_turn writes the user text with source "cc_gateway.user" and the
+// [2026-12-13 15:17] DudeMan CC (Claude Fable 5.2, laptop; SQ11) -- deposit_turn states who spoke (CC_NG_INPUT_LINES_TRACT)
+// What: with CC_NG_INPUT_LINES_TRACT on, deposit_turn writes the user text with source "cc_gateway.user" and the
 //       assistant text with "cc_gateway.self" (turn_source_ids). Off or absent: both "cc_gateway", as before.
 //       The Pith failure note keeps the bare id (it is neither speaker).
 // Why:  Josh 2026-12-13: "the mind should be able to identify 'self' from 'not self'". Design: docs
@@ -1607,14 +1610,14 @@ fn turn_source_ids(mark: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// CC_NG_SPEAKER_MARK_TRACT (LAW 5): 1 / true / yes = on. Absent = off. Its OWN name, not the daemon's
+/// CC_NG_INPUT_LINES_TRACT (LAW 5): 1 / true / yes = on. Absent = off. Its OWN name, not the daemon's
 /// CC_NG_SPEAKER_MARK, on purpose (review 2026-12-13, finding 4): a reader that does not know the two new ids
 /// skips them and trims them from the tract, so this writer must never go on by the same flip that turns the
 /// daemon's mark on. It goes on only after every reader of this tract (the laptop drain, and the other host's
 /// conduit drain) runs the code that accepts the ids. Nothing enforces that yet.
 fn speaker_mark_on() -> bool {
     matches!(
-        std::env::var("CC_NG_SPEAKER_MARK_TRACT")
+        std::env::var("CC_NG_INPUT_LINES_TRACT")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
