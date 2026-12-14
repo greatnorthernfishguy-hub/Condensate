@@ -1,4 +1,12 @@
 // ---- Changelog ----
+// [2026-12-13 15:17] DudeMan CC (Claude Fable 5.2, laptop; SQ11) -- deposit_turn states who spoke (CC_NG_SPEAKER_MARK)
+// What: with CC_NG_SPEAKER_MARK on, deposit_turn writes the user text with source "cc_gateway.user" and the
+//       assistant text with "cc_gateway.self" (turn_source_ids). Off or absent: both "cc_gateway", as before.
+//       The Pith failure note keeps the bare id (it is neither speaker).
+// Why:  Josh 2026-12-13: "the mind should be able to identify 'self' from 'not self'". Design: docs
+//       superpowers/specs/2026-09-16-cc-want-provenance-design.md row 1 (approved then, never built).
+// How:  the source id is a length-prefixed string, so no tract format change. NOT built into the running
+//       gateway; the reader side (NeuroGraph) must be on first.
 // [2026-06-22] Claude (Sonnet 4.6) — Initial build
 // What: CC-native KISS proxy for the Anthropic API.
 // Why:  KISS runs inside the NG sidecar (gateway-side, neurograph_rpc.py).
@@ -1563,10 +1571,35 @@ fn deposit_turn(user_message: Option<String>, assistant_text: String) {
     if let Some(dir) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let (said_to_me, said_by_me) = turn_source_ids(speaker_mark_on());
     if let Some(user_text) = user_message {
-        deposit_experience_entry(&path, "cc_gateway", user_text);
+        deposit_experience_entry(&path, said_to_me, user_text);
     }
-    deposit_experience_entry(&path, "cc_gateway", assistant_text);
+    deposit_experience_entry(&path, said_by_me, assistant_text);
+}
+
+/// [2026-12-13] Who spoke, stated by the variable the text is in and never worked out from the text: the source
+/// ids for (what was said TO the mind, what the mind said). Off: both are the bare id, as before. The reader
+/// (NeuroGraph cc_ng_organism, cc_gateway_source_speaker) accepts exactly these three ids; a reader older than
+/// that change skips the two new ones, so the switch goes on only after the reader is.
+fn turn_source_ids(mark: bool) -> (&'static str, &'static str) {
+    if mark {
+        ("cc_gateway.user", "cc_gateway.self")
+    } else {
+        ("cc_gateway", "cc_gateway")
+    }
+}
+
+/// CC_NG_SPEAKER_MARK (LAW 5; the same switch the daemon reads): 1 / true / yes = on. Absent = off.
+fn speaker_mark_on() -> bool {
+    matches!(
+        std::env::var("CC_NG_SPEAKER_MARK")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 /// Deposit one Pith failure as raw experience (LAW 7) on the gateway tract,
@@ -3695,6 +3728,12 @@ mod tests {
         ]}"#;
         let result = extract_last_user_message(body);
         assert_eq!(result, Some("still a real question".to_string()));
+    }
+
+    #[test]
+    fn turn_source_ids_state_the_speaker_only_when_the_switch_is_on() {
+        assert_eq!(turn_source_ids(false), ("cc_gateway", "cc_gateway"));
+        assert_eq!(turn_source_ids(true), ("cc_gateway.user", "cc_gateway.self"));
     }
 
     #[test]
