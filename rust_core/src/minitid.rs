@@ -1,6 +1,9 @@
 // ---- Changelog ----
-// [2026-12-13 15:17] DudeMan CC (Claude Fable 5.2, laptop; SQ11) -- deposit_turn states who spoke (CC_NG_SPEAKER_MARK)
-// What: with CC_NG_SPEAKER_MARK on, deposit_turn writes the user text with source "cc_gateway.user" and the
+// [2026-12-13 15:42] DudeMan CC -- review fixes (Codex gpt-6.3-astra 12-13, findings 4, 5): the switch has its own name
+//       (CC_NG_SPEAKER_MARK_TRACT), a failed tract write or directory creation is said on stderr and counted, and a
+//       test reads the ids back through the real writer (deposit_turn_to).
+// [2026-12-13 15:17] DudeMan CC (Claude Fable 5.2, laptop; SQ11) -- deposit_turn states who spoke (CC_NG_SPEAKER_MARK_TRACT)
+// What: with CC_NG_SPEAKER_MARK_TRACT on, deposit_turn writes the user text with source "cc_gateway.user" and the
 //       assistant text with "cc_gateway.self" (turn_source_ids). Off or absent: both "cc_gateway", as before.
 //       The Pith failure note keeps the bare id (it is neither speaker).
 // Why:  Josh 2026-12-13: "the mind should be able to identify 'self' from 'not self'". Design: docs
@@ -1556,8 +1559,16 @@ fn deposit_experience_entry(path: &str, source: &str, content: String) {
         content: content.into_bytes(),
     };
     let bytes = ng_tract::write::write_experience(&entry);
-    let _ = ng_tract::write::deposit_to_file(path, &bytes);
+    // [2026-12-13] a write that fails is SAID (it was discarded): the turn is not in the tract and the mind will
+    // not get it by this path. Class of error only, never the text.
+    if let Err(e) = ng_tract::write::deposit_to_file(path, &bytes) {
+        let n = TRACT_WRITE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        eprintln!("miniTID: gateway tract write FAILED (source {source}, failure {n} of this process): {e}");
+    }
 }
+
+/// Tract writes that failed in this process (said on stderr each time).
+static TRACT_WRITE_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Deposit both sides of one turn as raw experience (LAW 7) -- no
 /// classification, no embedding computed here (deferred to the daemon's
@@ -1567,15 +1578,21 @@ fn deposit_experience_entry(path: &str, source: &str, content: String) {
 /// deposits via a delayed synapse regardless of physical turn boundaries.
 /// Fails soft: this must never affect the proxied response to the client.
 fn deposit_turn(user_message: Option<String>, assistant_text: String) {
-    let path = cc_gateway_tract_path();
-    if let Some(dir) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(dir);
+    deposit_turn_to(&cc_gateway_tract_path(), speaker_mark_on(), user_message, assistant_text);
+}
+
+/// deposit_turn with the path and the switch as parameters, so a test needs no process env.
+fn deposit_turn_to(path: &str, mark: bool, user_message: Option<String>, assistant_text: String) {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("miniTID: cannot make the gateway tract directory: {e}");
+        }
     }
-    let (said_to_me, said_by_me) = turn_source_ids(speaker_mark_on());
+    let (said_to_me, said_by_me) = turn_source_ids(mark);
     if let Some(user_text) = user_message {
-        deposit_experience_entry(&path, said_to_me, user_text);
+        deposit_experience_entry(path, said_to_me, user_text);
     }
-    deposit_experience_entry(&path, said_by_me, assistant_text);
+    deposit_experience_entry(path, said_by_me, assistant_text);
 }
 
 /// [2026-12-13] Who spoke, stated by the variable the text is in and never worked out from the text: the source
@@ -1590,10 +1607,14 @@ fn turn_source_ids(mark: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// CC_NG_SPEAKER_MARK (LAW 5; the same switch the daemon reads): 1 / true / yes = on. Absent = off.
+/// CC_NG_SPEAKER_MARK_TRACT (LAW 5): 1 / true / yes = on. Absent = off. Its OWN name, not the daemon's
+/// CC_NG_SPEAKER_MARK, on purpose (review 2026-12-13, finding 4): a reader that does not know the two new ids
+/// skips them and trims them from the tract, so this writer must never go on by the same flip that turns the
+/// daemon's mark on. It goes on only after every reader of this tract (the laptop drain, and the other host's
+/// conduit drain) runs the code that accepts the ids. Nothing enforces that yet.
 fn speaker_mark_on() -> bool {
     matches!(
-        std::env::var("CC_NG_SPEAKER_MARK")
+        std::env::var("CC_NG_SPEAKER_MARK_TRACT")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
@@ -3734,6 +3755,32 @@ mod tests {
     fn turn_source_ids_state_the_speaker_only_when_the_switch_is_on() {
         assert_eq!(turn_source_ids(false), ("cc_gateway", "cc_gateway"));
         assert_eq!(turn_source_ids(true), ("cc_gateway.user", "cc_gateway.self"));
+    }
+
+    #[test]
+    fn deposit_turn_to_writes_the_speaker_ids_through_the_real_writer() {
+        use ng_tract::read::{ReadResult, TractReader};
+        use ng_tract::TractEntry;
+        for (mark, want) in [
+            (true, vec!["cc_gateway.user", "cc_gateway.self"]),
+            (false, vec!["cc_gateway", "cc_gateway"]),
+        ] {
+            let tmp = std::env::temp_dir().join(format!("minitid_speaker_{}_{}.tract", std::process::id(), mark));
+            let _ = std::fs::remove_file(&tmp);
+            deposit_turn_to(tmp.to_str().unwrap(), mark, Some("said to the mind".to_string()), "said by the mind".to_string());
+            let data = std::fs::read(&tmp).expect("tract file should exist");
+            let mut reader = TractReader::new(&data);
+            let mut got = Vec::new();
+            while let Some(result) = reader.next_entry() {
+                if let Ok(ReadResult::Entry(TractEntry::Experience(exp))) = result {
+                    got.push((exp.source.clone(), String::from_utf8_lossy(&exp.content).to_string()));
+                }
+            }
+            assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), want);
+            assert_eq!(got[0].1, "said to the mind");
+            assert_eq!(got[1].1, "said by the mind");
+            std::fs::remove_file(&tmp).ok();
+        }
     }
 
     #[test]
