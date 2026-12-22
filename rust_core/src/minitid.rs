@@ -1,4 +1,23 @@
 // ---- Changelog ----
+// [2026-12-22 13:25] DudeMan CC (Claude Fable 5.2, laptop; SQ11) -- KISS and Pith rework, step 5, SHADOW
+// What: the provider_context request now carries what is in front of the model as a WINDOW: every genuine
+//       human turn and every assistant turn's text, in order (conversation_window). The daemon's answer may
+//       carry a `conversation` part (the window's turns as the phrases the mind holds for them); it is kept
+//       on success AND on failure and written to the #433 review record under `window` (per turn: who,
+//       chars, 8 hex of its sha256 -- never a second copy of the text; the window's bytes; the time the
+//       daemon took; the daemon's conversation part). NOTHING of it reaches a model: compose_provider_messages
+//       and select_forwarded are untouched.
+// Why:  Josh 2026-12-21: KISS is the middleman over the context window ("extract the gestalt"); "Plan is to
+//       send it to the model once we can see anything that CAN replace the chat history coming through."
+//       Josh 2026-12-22: "Yes to 1 and 2 ... this is a rework, not a new build." Until now the request sent
+//       the current instruction alone, so nothing could show what the mind holds of the window.
+//       Design: docs superpowers/specs/2026-12-21-kiss-and-pith-on-todays-mind-design.md s4.2, s12.
+// How:  the gateway sends TEXTS; the engine names them (the id rule is never copied here: law review of the
+//       design). A human turn's text is genuine_user_text (the deposit's own cut), with its genuine blocks
+//       as `parts` when it has several; an assistant turn's text is its text blocks joined with no
+//       separator (as reconstruct_assistant_text joins a response's deltas). daemon_provider_context returns
+//       (context, conversation). PithOutcome / PithRewrite carry the review value; review_record takes it.
+//       The old test "the instruction is the only cue" is replaced: that rule is the one this step changes.
 // [2026-10-29] DudeMan CC (Claude Opus 5.5, laptop) — Card 9 (zero-replay switch) + #433 review
 //   retention, on the checked card stack (7fbbe83) merged with the deployed line (be77994, #1173/#1185)
 // What: (1) MERGE: the card stack (Cards 2/7/7b, counts line) and the deployed durable-deposit line had
@@ -1057,15 +1076,19 @@ fn configured_pith_shadow_min_interval_ms(value: Option<&str>) -> u64 {
 }
 
 /// Call the CC daemon's read-only `provider_context` handler.  The request
-/// carries the current instruction as its only cue; it never sends
-/// transcript history.  Accept only the producer's closed fresh states.
-/// `Err` says why, for the raw failure deposit.
+/// carries the current instruction as its cue and, since KISS step 5, the
+/// conversation window as texts (what is in front of the model).  Accept only
+/// the producer's closed fresh states.  First value: the context, or why not
+/// (for the raw failure deposit).  Second: the daemon's `conversation` part,
+/// kept whether or not the context was fresh.
 async fn daemon_provider_context(
     current_instruction: String,
+    window: Vec<Value>,
     daemon: impl Into<PithDaemon>,
-) -> Result<String, String> {
+) -> (Result<String, String>, Option<Value>) {
+    type Answer = (Result<String, String>, Option<Value>);
     let PithDaemon { sock, read, total, hold_worker } = daemon.into();
-    let mut worker = tokio::task::spawn_blocking(move || -> Result<String, String> {
+    let mut worker = tokio::task::spawn_blocking(move || -> Result<Answer, String> {
         let mut stream = UnixStream::connect(&sock)
             .map_err(|e| format!("daemon socket unavailable: {e}"))?;
         let t = read;
@@ -1075,7 +1098,7 @@ async fn daemon_provider_context(
         stream
             .set_write_timeout(Some(t))
             .map_err(|e| format!("daemon socket setup failed: {e}"))?;
-        let req = provider_context_request(&current_instruction);
+        let req = provider_context_request(&current_instruction, &window);
         let mut line = serde_json::to_vec(&req)
             .map_err(|e| format!("provider_context request encode failed: {e}"))?;
         line.push(b'\n');
@@ -1104,16 +1127,24 @@ async fn daemon_provider_context(
         if buf.last() != Some(&b'\n') {
             return Err("daemon closed without a complete response line".to_string());
         }
-        parse_provider_response(&buf).ok_or_else(|| not_fresh_reason(&buf))
+        let conversation = conversation_of(&buf);
+        Ok((
+            parse_provider_response(&buf).ok_or_else(|| not_fresh_reason(&buf)),
+            conversation,
+        ))
     });
     match tokio::time::timeout(total, &mut worker).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => Err(format!("daemon worker failed: {e}")),
+        Ok(Ok(Ok(answer))) => answer,
+        Ok(Ok(Err(e))) => (Err(e), None),
+        Ok(Err(e)) => (Err(format!("daemon worker failed: {e}")), None),
         Err(_) => {
             if hold_worker {
                 let _ = worker.await; // shadow: the caller's slot covers the daemon-side wait too
             }
-            Err(format!("daemon did not answer within {} ms", total.as_millis()))
+            (
+                Err(format!("daemon did not answer within {} ms", total.as_millis())),
+                None,
+            )
         }
     }
 }
@@ -1135,13 +1166,95 @@ fn not_fresh_reason(buf: &[u8]) -> String {
     format!("{base}: state={state} warnings={warnings}")
 }
 
-fn provider_context_request(current_instruction: &str) -> Value {
+fn provider_context_request(current_instruction: &str, window: &[Value]) -> Value {
     serde_json::json!({
         "event": "provider_context",
         "data": {
             "current_instruction": current_instruction,
+            "window": window,
         }
     })
+}
+
+/// KISS step 5 (shadow): what is in front of the model, in order, as TEXTS.  A
+/// human turn is `genuine_user_text` (the same cut the deposit makes) and, when
+/// it has several genuine blocks, those blocks as `parts`; an assistant turn is
+/// its text blocks joined with no separator, the way one response's text deltas
+/// are joined for its deposit.  Tool traffic, injected harness context and
+/// turns with no text are not in it.  The engine names each text; no id rule
+/// lives here.
+fn conversation_window(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for msg in messages {
+        match msg["role"].as_str() {
+            Some("user") => {
+                let Some(text) = genuine_user_text(msg) else {
+                    continue;
+                };
+                let parts: Vec<&str> = match &msg["content"] {
+                    Value::Array(blocks) => blocks
+                        .iter()
+                        .filter(|block| block["type"].as_str() == Some("text"))
+                        .filter_map(|block| block["text"].as_str())
+                        .filter(|t| {
+                            genuine_user_text(&serde_json::json!({"role": "user", "content": t}))
+                                .is_some()
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut entry = serde_json::json!({"who": "human", "text": text});
+                if parts.len() > 1 {
+                    entry["parts"] = serde_json::json!(parts);
+                }
+                out.push(entry);
+            }
+            Some("assistant") => {
+                let text = content_texts(&msg["content"]).concat();
+                if text.is_empty() {
+                    continue;
+                }
+                out.push(serde_json::json!({"who": "assistant", "text": text}));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The review record's account of one window: per turn who it is from, its
+/// length in characters and 8 hex of its sha256 (enough to see, offline, which
+/// turns changed between two requests of a session) -- never the text again --
+/// and the window's size as sent.
+fn window_review(window: &[Value]) -> Value {
+    let turns: Vec<Value> = window
+        .iter()
+        .map(|e| {
+            let text = e["text"].as_str().unwrap_or("");
+            let digest: String = Sha256::digest(text.as_bytes())
+                .iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            serde_json::json!([
+                if e["who"].as_str() == Some("assistant") { "a" } else { "h" },
+                text.chars().count(),
+                digest
+            ])
+        })
+        .collect();
+    serde_json::json!({
+        "turns": turns,
+        "bytes": serialized_messages_bytes(window),
+    })
+}
+
+/// The daemon's `conversation` part of a provider_context answer, whatever the
+/// answer's own state (it is computed first and without the mind's lock).
+fn conversation_of(bytes: &[u8]) -> Option<Value> {
+    let mut resp: Value = serde_json::from_slice(bytes).ok()?;
+    let conv = resp.get_mut("conversation")?.take();
+    conv.is_object().then_some(conv)
 }
 
 fn parse_provider_response(bytes: &[u8]) -> Option<String> {
@@ -1573,6 +1686,9 @@ struct PithOutcome {
     messages: Vec<Value>,
     failure: Option<PithFailure>,
     stripped: usize,
+    /// KISS step 5 (shadow): the window sent and what the daemon said of it,
+    /// for the review record only.  None when no daemon call was made.
+    window: Option<Value>,
 }
 
 /// A Pith failure forwards the original inbound messages unchanged (LAW 3
@@ -1585,6 +1701,7 @@ fn pith_failure_outcome(
         messages: messages.to_vec(),
         failure: Some(failure),
         stripped: 0,
+        window: None,
     }
 }
 
@@ -1603,12 +1720,22 @@ async fn apply_pith_peninsula(
             PithFailure::new("gate decision", "request carries no genuine human turn"),
         );
     };
-    match daemon_provider_context(current_instruction, sock).await {
+    let window = conversation_window(messages);
+    let mut review = window_review(&window);
+    let asked = std::time::Instant::now();
+    let (context, conversation) = daemon_provider_context(current_instruction, window, sock).await;
+    review["daemon_ms"] = serde_json::json!(asked.elapsed().as_millis() as u64);
+    review["conversation"] = conversation.unwrap_or(Value::Null);
+    let outcome = match context {
         Ok(context) => apply_provider_result(messages, decision, Some(&context)),
         Err(why) => pith_failure_outcome(
             messages,
             PithFailure::new("daemon provider_context", why),
         ),
+    };
+    PithOutcome {
+        window: Some(review),
+        ..outcome
     }
 }
 
@@ -1649,6 +1776,7 @@ fn apply_provider_result(
             messages: out,
             failure: None,
             stripped,
+            window: None,
         },
         None => PithOutcome {
             stripped,
@@ -1842,6 +1970,7 @@ fn review_record(
     msgs_in: usize,
     composed: Option<&[u8]>,
     failure: Option<&PithFailure>,
+    window: Option<&Value>,
 ) -> Value {
     let composed_messages = composed
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
@@ -1857,6 +1986,7 @@ fn review_record(
         "msgs_in": msgs_in,
         "failure": failure.map(|f| serde_json::json!({"what": f.what, "why": f.why})),
         "composed_messages": composed_messages,
+        "window": window,
     })
 }
 
@@ -2631,6 +2761,8 @@ struct PithRewrite {
     body: Option<Vec<u8>>,
     failure: Option<PithFailure>,
     stripped: usize,
+    /// KISS step 5 (shadow): see PithOutcome.window.  For the review record.
+    window: Option<Value>,
 }
 
 /// Run every `/v1/messages` request body through Pith.  On success the result
@@ -2661,6 +2793,7 @@ async fn rewrite_request_body(
                     format!("not valid JSON: {err}"),
                 )),
                 stripped: 0,
+                window: None,
             }
         }
     };
@@ -2677,6 +2810,7 @@ async fn rewrite_request_body(
                     body: None,
                     failure: None,
                     stripped: 0,
+                    window: None,
                 };
             };
             let Some(messages) = body["messages"].as_array().cloned() else {
@@ -2685,6 +2819,7 @@ async fn rewrite_request_body(
                     body: None,
                     failure: Some(failure),
                     stripped: 0,
+                    window: None,
                 };
             };
             pith_failure_outcome(&messages, failure)
@@ -2696,8 +2831,10 @@ async fn rewrite_request_body(
             body: None,
             failure: outcome.failure,
             stripped: outcome.stripped,
+            window: outcome.window,
         };
     }
+    let review_window = outcome.window;
     body["messages"] = Value::Array(outcome.messages);
     // Serializing a serde_json::Value cannot fail: every map key is a string.
     let bytes = serde_json::to_vec(&body).expect("a serde_json::Value always serializes");
@@ -2705,6 +2842,7 @@ async fn rewrite_request_body(
         body: Some(bytes),
         failure: None,
         stripped: outcome.stripped,
+        window: review_window,
     }
 }
 
@@ -2796,6 +2934,7 @@ async fn pith_pass(
             .await;
     let path = request_path_class(&rewrite);
     let stripped = rewrite.stripped;
+    let review_window = rewrite.window.clone();
     let review_dir = pith_review_dir();
     let review_session = review_dir.as_ref().and_then(|_| {
         serde_json::from_slice::<Value>(&body_bytes)
@@ -2841,6 +2980,7 @@ async fn pith_pass(
                 msgs_in,
                 composed.as_deref(),
                 failure_for_review.as_ref(),
+                review_window.as_ref(),
             );
             let written = tokio::task::spawn_blocking(move || {
                 write_review_record(&dir, now.as_secs(), &record)
@@ -2964,7 +3104,7 @@ fn shadow_pith_with(
                     let session = original.as_ref().and_then(|b| session_key(b, &headers));
                     let why = PithFailure::new("shadow", why);
                     let record = review_record(
-                        now.as_secs_f64(), false, "shadow_skipped", 0, session.as_deref(), msgs_in, None, Some(&why),
+                        now.as_secs_f64(), false, "shadow_skipped", 0, session.as_deref(), msgs_in, None, Some(&why), None,
                     );
                     let written = tokio::task::spawn_blocking(move || write_review_record(&dir, now.as_secs(), &record))
                         .await
@@ -4035,14 +4175,76 @@ mod tests {
     }
 
     #[test]
-    fn provider_socket_request_contains_the_cue_and_no_history() {
-        let request = provider_context_request(INCIDENT_TASK);
+    fn provider_socket_request_carries_the_cue_and_the_window_as_texts() {
+        // KISS step 5 (2026-12-22): the window goes as texts in order; raw messages never do.
+        let window = conversation_window(&[
+            json!({"role": "user", "content": "first ask"}),
+            json!({"role": "assistant", "content": [
+                {"type": "text", "text": "part one, "},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}},
+                {"type": "text", "text": "part two"}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "out"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {}}]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>\ninjected</system-reminder>"},
+                {"type": "text", "text": "block a"},
+                {"type": "text", "text": "block b"}]}),
+        ]);
+        assert_eq!(
+            window,
+            vec![
+                json!({"who": "human", "text": "first ask"}),
+                json!({"who": "assistant", "text": "part one, part two"}),
+                json!({"who": "human", "text": "block a\nblock b", "parts": ["block a", "block b"]}),
+            ],
+            "tool traffic, a turn with no text and injected context are left out; a human turn is cut as the deposit cuts it"
+        );
+        // the human text IS the deposit's own text for that message
+        assert_eq!(
+            window[2]["text"].as_str().map(str::to_string),
+            genuine_user_text(&json!({"role": "user", "content": [
+                {"type": "text", "text": "block a"}, {"type": "text", "text": "block b"}]}))
+        );
+        let request = provider_context_request(INCIDENT_TASK, &window);
         assert_eq!(request["event"], "provider_context");
         assert_eq!(request["data"]["current_instruction"], INCIDENT_TASK);
-        assert_eq!(request["data"].as_object().unwrap().len(), 1, "the instruction is the only cue");
+        assert_eq!(request["data"]["window"], json!(window));
+        assert_eq!(request["data"].as_object().unwrap().len(), 2);
         assert!(request.get("messages").is_none());
-        assert!(request["data"].get("turns").is_none());
         assert!(request["data"].get("history").is_none());
+    }
+
+    #[test]
+    fn window_review_holds_no_second_copy_of_the_text() {
+        let window = vec![
+            json!({"who": "human", "text": "a private sentence nobody else wrote"}),
+            json!({"who": "assistant", "text": "its equally private answer"}),
+        ];
+        let review = window_review(&window);
+        let line = serde_json::to_string(&review).unwrap();
+        assert!(!line.contains("private"), "{line}");
+        assert_eq!(review["turns"][0][0], "h");
+        assert_eq!(review["turns"][0][1], 36);
+        assert_eq!(review["turns"][1][0], "a");
+        assert_eq!(review["turns"][0][2].as_str().unwrap().len(), 8);
+        assert_ne!(review["turns"][0][2], review["turns"][1][2]);
+        assert_eq!(review["bytes"], serialized_messages_bytes(&window));
+        // a changed character changes the digest
+        let other = window_review(&[json!({"who": "human", "text": "a private sentence nobody else wrote."})]);
+        assert_ne!(other["turns"][0][2], review["turns"][0][2]);
+    }
+
+    #[test]
+    fn the_conversation_part_is_read_from_a_failed_answer_too() {
+        let conv = json!({"state": "ok", "text": "USER turn, as phrases:\n- x", "held": 1});
+        let busy = serde_json::to_vec(&json!({
+            "ok": true, "state": "unavailable", "warnings": ["graph_busy"], "conversation": conv
+        })).unwrap();
+        assert_eq!(parse_provider_response(&busy), None, "the context itself is not fresh");
+        assert_eq!(conversation_of(&busy), Some(conv));
+        assert_eq!(conversation_of(br#"{"ok":true,"conversation":"text"}"#), None, "only an object is a part");
+        assert_eq!(conversation_of(br#"{"ok":true}"#), None);
+        assert_eq!(conversation_of(b"not json"), None);
     }
 
     #[test]
@@ -4424,6 +4626,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_window_goes_to_the_daemon_and_its_conversation_part_reaches_the_review_record() {
+        // KISS step 5 (shadow), end to end over a real socket: the request line carries the window in
+        // order; the daemon's conversation part is kept on a SUCCESS and on a FAILED lookup; nothing of
+        // it is in what is forwarded.
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let conv = json!({"state": "ok", "text": "KISS-CONVERSATION-PART", "held": 2, "not_held": 1});
+        for (case, lookup_ok) in [("ok", true), ("busy", false)] {
+            let sock = format!("/tmp/minitid-test-window-{case}-{}.sock", std::process::id());
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let mut response = if lookup_ok {
+                daemon_response("## Who I Am\n- identity", 1)
+            } else {
+                json!({"ok": true, "state": "unavailable", "context": "", "source": "cc_neurograph_topology",
+                       "coherence": "unavailable", "anchors": [], "warnings": ["graph_busy"], "assemblies": 0})
+            };
+            response["conversation"] = conv.clone();
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let daemon = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                tx.send(line).unwrap();
+                let mut body = serde_json::to_vec(&response).unwrap();
+                body.push(b'\n');
+                stream.write_all(&body).unwrap();
+            });
+            let messages = history_then_live_turn(2);
+            let expected_window = conversation_window(&messages);
+            assert!(expected_window.len() >= 4, "{expected_window:?}");
+            let request_body = body(&format!("window-{case}-session"), messages);
+            let sessions = test_sessions();
+            let inbound = serde_json::to_vec(&request_body).unwrap();
+            let rewrite = rewrite_request_body(&inbound, &headers(None), &sessions, sock.clone()).await;
+            daemon.join().unwrap();
+            let _ = std::fs::remove_file(&sock);
+
+            let asked: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+            assert_eq!(asked["data"]["window"], json!(expected_window), "{case}: the window, in order");
+            assert_eq!(asked["data"]["window"][0], json!({"who": "human", "text": "obsolete human turn one"}));
+
+            assert_eq!(rewrite.failure.is_none(), lookup_ok, "{case}");
+            let window = rewrite.window.clone().expect("a daemon call leaves a window record");
+            assert_eq!(window["conversation"], conv, "{case}: the part is kept whatever the lookup said");
+            assert_eq!(window["turns"].as_array().unwrap().len(), expected_window.len());
+            assert!(window["daemon_ms"].is_u64());
+            let record = review_record(1.0, false, request_path_class(&rewrite), 0, None, 9,
+                                       rewrite.body.as_deref(), rewrite.failure.as_ref(), rewrite.window.as_ref());
+            assert_eq!(record["window"]["conversation"]["text"], "KISS-CONVERSATION-PART");
+            let forwarded = forwarded_bytes(rewrite, &inbound);
+            assert!(!String::from_utf8_lossy(&forwarded).contains("KISS-CONVERSATION-PART"),
+                    "{case}: shadow -- the part reaches no model");
+        }
+    }
+
+    #[tokio::test]
     async fn composition_failure_forwards_original_bytes_byte_identical() {
         // A usable provider context, but the live tail carries an inseparable
         // surfaced marker, so composition fails.
@@ -4602,6 +4861,7 @@ mod tests {
                 body,
                 failure,
                 stripped: 0,
+                window: None,
             })
         };
         assert_eq!(class(Some(Vec::new()), None), "pith");
@@ -4617,11 +4877,13 @@ mod tests {
         // Isolates the socket layer itself: connect() failure must surface as
         // an Err naming the cause within the function's own bounded timeout,
         // not hang or panic.
-        let out = daemon_provider_context(
+        let (out, conversation) = daemon_provider_context(
             "some current instruction".to_string(),
+            Vec::new(),
             missing_sock(),
         )
         .await;
+        assert_eq!(conversation, None);
         let why = out.expect_err("an absent socket is an error");
         assert!(why.starts_with("daemon socket unavailable: "), "{why}");
     }
@@ -4742,6 +5004,7 @@ mod tests {
                 body: None,
                 failure: Some(PithFailure::new("request body", "no messages array")),
                 stripped: 0,
+                window: None,
             }
         );
         assert!(sessions.lock().unwrap().entries.is_empty());
@@ -4768,6 +5031,7 @@ mod tests {
                 body: None,
                 failure: None,
                 stripped: 0,
+                window: None,
             }
         );
 
@@ -4790,6 +5054,7 @@ mod tests {
                 body: None,
                 failure: None,
                 stripped: 0,
+                window: None,
             }
         );
         assert!(sessions.lock().unwrap().entries.is_empty());
@@ -5040,7 +5305,7 @@ mod tests {
             hold_worker: false,
         };
         let t = std::time::Instant::now();
-        let err = daemon_provider_context("hi".into(), daemon).await.unwrap_err();
+        let err = daemon_provider_context("hi".into(), Vec::new(), daemon).await.0.unwrap_err();
         assert!(t.elapsed() < std::time::Duration::from_millis(1_000), "{:?}", t.elapsed());
         assert_eq!(err, "daemon did not answer within 300 ms");
         hold.join().unwrap();
@@ -5201,7 +5466,9 @@ mod tests {
     #[test]
     fn review_record_keeps_the_composition_or_the_failure_raw() {
         let composed = serde_json::to_vec(&json!({"model": "m", "messages": [{"role": "user", "content": "x"}]})).unwrap();
-        let ok = review_record(1.5, false, "pith", 2, Some("sess"), 7, Some(&composed), None);
+        let window = json!({"turns": [["h", 3, "aabbccdd"]], "bytes": 40, "daemon_ms": 12, "conversation": null});
+        let ok = review_record(1.5, false, "pith", 2, Some("sess"), 7, Some(&composed), None, Some(&window));
+        assert_eq!(ok["window"], window);
         assert_eq!(ok["mode"], "shadow");
         assert_eq!(ok["path"], "pith");
         assert_eq!(ok["stripped"], 2);
@@ -5213,7 +5480,8 @@ mod tests {
         assert!(!digest.contains("sess"), "the session id is digested, never stored");
 
         let why = PithFailure::new("daemon", "socket absent");
-        let bad = review_record(2.0, true, "failure", 0, None, 3, None, Some(&why));
+        let bad = review_record(2.0, true, "failure", 0, None, 3, None, Some(&why), None);
+        assert!(bad["window"].is_null());
         assert_eq!(bad["mode"], "live");
         assert_eq!(bad["failure"], json!({"what": "daemon", "why": "socket absent"}));
         assert!(bad["composed_messages"].is_null());
