@@ -1196,10 +1196,7 @@ fn conversation_window(messages: &[Value]) -> Vec<Value> {
                         .iter()
                         .filter(|block| block["type"].as_str() == Some("text"))
                         .filter_map(|block| block["text"].as_str())
-                        .filter(|t| {
-                            genuine_user_text(&serde_json::json!({"role": "user", "content": t}))
-                                .is_some()
-                        })
+                        .filter(|t| is_genuine_human_text(t))
                         .collect(),
                     _ => Vec::new(),
                 };
@@ -1816,6 +1813,17 @@ fn is_synthetic_harness_text(text: &str) -> bool {
 /// last-user deposit, turn cadence, and current-instruction protection all use
 /// one semantic boundary. A mixed array keeps every human block and excludes
 /// independently injected context blocks.
+/// One text block is a human's own words: not empty, not injected harness
+/// context, not Claude's compaction request or summary.  The one statement of
+/// that rule (law review #20561): `genuine_user_text` and the conversation
+/// window's `parts` both ask here.
+fn is_genuine_human_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !is_synthetic_harness_text(text)
+        && !is_claude_compaction_request_text(text)
+        && !is_claude_compacted_summary_text(text)
+}
+
 fn genuine_user_text(msg: &Value) -> Option<String> {
     if msg["role"].as_str() != Some("user")
         || msg["isMeta"].as_bool() == Some(true)
@@ -1823,12 +1831,7 @@ fn genuine_user_text(msg: &Value) -> Option<String> {
     {
         return None;
     }
-    let is_genuine = |text: &str| {
-        !text.trim().is_empty()
-            && !is_synthetic_harness_text(text)
-            && !is_claude_compaction_request_text(text)
-            && !is_claude_compacted_summary_text(text)
-    };
+    let is_genuine = is_genuine_human_text;
     let text = match &msg["content"] {
         Value::String(text) if is_genuine(text) => text.clone(),
         Value::Array(blocks) => {
